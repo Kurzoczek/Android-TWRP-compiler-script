@@ -31,10 +31,54 @@ def fold_identifier(value):
         "NFKD", unicodedata.normalize("NFKD", value).casefold())
 
 
+def configured_identifiers():
+    return [v.strip() for v in re.split(
+        r"[,;\n]+", os.environ.get("SWARM_FORBIDDEN_IDENTIFIERS", "")) if v.strip()]
+
+
 def identifiers():
     values = [os.environ.get("GITHUB_REPOSITORY_OWNER", "")]
-    values.extend(re.split(r"[,;\n]+", os.environ.get("SWARM_FORBIDDEN_IDENTIFIERS", "")))
+    values.extend(configured_identifiers())
     return sorted({v.strip() for v in values if v.strip()})
+
+
+def word_character(value):
+    # Marks belong to the same token after Unicode decomposition.
+    return unicodedata.category(value)[0] in "LMN"
+
+
+def contains_word(value, words, final=True, left_known=True):
+    """Match complete Unicode tokens, waiting for the right boundary if needed."""
+    for word in words:
+        start = 0
+        while True:
+            index = value.find(word, start)
+            if index < 0:
+                break
+            end = index + len(word)
+            # A decoder replacement marks an unknown boundary, not a separator.
+            left = (left_known if index == 0 else
+                    value[index - 1] != "\ufffd" and not word_character(value[index - 1]))
+            right = (final if end == len(value) else
+                     value[end] != "\ufffd" and not word_character(value[end]))
+            if left and right:
+                return True
+            start = index + 1
+    return False
+
+
+def redact_root_license(data, owner):
+    """Permit only the exact, single owner copyright attribution in a root license."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", owner):
+        return data
+    # Do not relax other entries, arbitrary license text, or path/file names.
+    pattern = re.compile(rb"(?im)^Copyright \(c\) [0-9]{4} (" +
+                         re.escape(owner.encode("ascii")) + rb")(?=\r?$)")
+    matches = list(pattern.finditer(data))
+    if len(matches) != 1:
+        return data
+    start, end = matches[0].span(1)
+    return data[:start] + b" " * (end - start) + data[end:]
 
 
 class DecompositionStream:
@@ -66,7 +110,7 @@ class DecompositionStream:
 class UnicodeSearchStream:
     """Decode arbitrary bytes without joining text across invalid sequences."""
 
-    def __init__(self, encoding, offset, names, overlap):
+    def __init__(self, encoding, offset, names, overlap, words=()):
         self.decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
         self.offset = offset
         self.first = DecompositionStream()
@@ -74,6 +118,8 @@ class UnicodeSearchStream:
         self.names = names
         self.overlap = overlap
         self.tail = ""
+        self.words = words
+        self.left_known = True
 
     def feed(self, data, final=False):
         if self.offset:
@@ -83,19 +129,33 @@ class UnicodeSearchStream:
         text = self.decoder.decode(data, final=final)
         folded = self.first.feed(text, final=final).casefold()
         normalized = self.second.feed(folded, final=final)
-        if not normalized:
+        if not normalized and not final:
             return False
         value = self.tail + normalized
-        if any(name in value for name in self.names):
+        if (any(name in value for name in self.names)
+                or contains_word(value, self.words, final, self.left_known)):
             return True
+        if len(value) > self.overlap:
+            self.left_known = False
         self.tail = value[-self.overlap:] if self.overlap else ""
         return False
 
 
 class Audit:
     def __init__(self, names, proof_dir=None, installer_format="inno"):
-        self.names = tuple(sorted({fold_identifier(name) for name in names if name}))
-        self.text_overlap = max((len(name) for name in self.names), default=1) - 1
+        # Plain entries always retain the original strict substring policy.
+        strict = [name for name in names if name and not name.startswith("word:")]
+        words = [name[5:].strip() for name in names if name.startswith("word:")]
+        if any(not word for word in words):
+            raise ValueError("Empty word identifier")
+        self.names = tuple(sorted({fold_identifier(name) for name in strict}))
+        self.words = tuple(sorted({fold_identifier(word) for word in words}))
+        if any(not word_character(word[0]) or not word_character(word[-1])
+               for word in self.words):
+            raise ValueError("Word identifier must begin and end with a letter, mark or number")
+        self.text_overlap = max(
+            max((len(name) - 1 for name in self.names), default=0),
+            max((len(word) + 1 for word in self.words), default=0))
         # Preserve the fast byte search for ASCII identifiers only. Applying
         # bytes.lower() to an encoded non-ASCII character corrupts UTF-16.
         self.ascii_patterns = {
@@ -106,7 +166,7 @@ class Audit:
         # Exact byte matches also protect non-ASCII identifiers embedded at
         # arbitrary offsets in executables and other binary files.
         self.exact_patterns = {
-            name.encode(enc) for name in names if not name.isascii()
+            name.encode(enc) for name in strict if not name.isascii()
             for enc in ("utf-8", "utf-16le", "utf-16be")
         }
         self.byte_overlap = max(self.byte_overlap,
@@ -118,7 +178,7 @@ class Audit:
     def stream(self, stream, label):
         tail = b""
         readers = [
-            UnicodeSearchStream(enc, offset, self.names, self.text_overlap)
+            UnicodeSearchStream(enc, offset, self.names, self.text_overlap, self.words)
             for enc, offset in (("utf-8", 0), ("utf-16le", 0), ("utf-16le", 1),
                                 ("utf-16be", 0), ("utf-16be", 1))
         ]
@@ -143,7 +203,7 @@ class Audit:
 
     def name(self, label):
         value = fold_identifier(label)
-        if any(name in value for name in self.names):
+        if any(name in value for name in self.names) or contains_word(value, self.words):
             self.hits += 1
             print("Privacy identifier found in a file name", file=sys.stderr)
             return "[redacted file name]"
@@ -155,13 +215,22 @@ class Audit:
             output.seek(0)
             self.stream(output, label)
 
-    def file(self, path, label, packages=False):
+    def file(self, path, label, packages=False, root_license=False):
         label = self.name(label)
         if path.is_symlink():
             self.stream(io.BytesIO(os.readlink(path).encode()), label + " (link)")
             return
         with path.open("rb") as stream:
-            self.stream(stream, label)
+            if root_license and path.name.casefold() == "license":
+                data = stream.read(READ_SIZE + 1)
+                if len(data) <= READ_SIZE:
+                    self.stream(io.BytesIO(redact_root_license(
+                        data, os.environ.get("GITHUB_REPOSITORY_OWNER", ""))), label)
+                else:
+                    stream.seek(0)
+                    self.stream(stream, label)
+            else:
+                self.stream(stream, label)
         lower = path.name.lower()
         if lower.endswith((".zip", ".apk", ".aab", ".jar")):
             with zipfile.ZipFile(path) as archive:
@@ -277,6 +346,12 @@ def main():
     parser.add_argument("--record-installer", nargs=3, type=Path, metavar=("SETUP_EXE", "PORTABLE_ZIP", "INSTALLED_DIR"))
     args = parser.parse_args()
     names = identifiers()
+    if os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
+        owner = fold_identifier(os.environ.get("GITHUB_REPOSITORY_OWNER", ""))
+        additional = [v[5:].strip() if v.startswith("word:") else v
+                      for v in configured_identifiers()]
+        if not any(v and fold_identifier(v) != owner for v in additional):
+            parser.error("SWARM_FORBIDDEN_IDENTIFIERS is missing or has no additional identifiers; publication must stop.")
     if not names or not (args.source or args.artifacts or args.artifact):
         parser.error("Provide identifiers through the environment and a scan directory.")
     audit = Audit(names, args.installer_proof_dir, args.installer_format)
@@ -297,7 +372,7 @@ def main():
                 audit.name(relative)
                 gitlinks += 1
                 continue
-            audit.file(root / relative, relative)
+            audit.file(root / relative, relative, root_license=relative.casefold() == "license")
             count += 1
         if gitlinks:
             print(f"Privacy audit: {gitlinks} external submodule pointers (path checked, external contents excluded).")

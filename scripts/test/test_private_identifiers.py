@@ -113,7 +113,7 @@ class PrivacyScannerTests(unittest.TestCase):
             git("add", "neutral.txt")
             git("update-index", "--add", "--cacheinfo", "160000," + "1" * 40 + ",external-engine")
             env = dict(os.environ, GITHUB_REPOSITORY_OWNER="fictionaloperator",
-                       SWARM_FORBIDDEN_IDENTIFIERS="")
+                       SWARM_FORBIDDEN_IDENTIFIERS="secondsyntheticprobe")
             result = subprocess.run([sys.executable, "-B", str(SCANNER), "--source", root],
                                     env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -124,7 +124,7 @@ class PrivacyScannerTests(unittest.TestCase):
             path = Path(root) / "fixture.bin"
             path.write_bytes(b"FictionalOperator")
             env = dict(os.environ, GITHUB_REPOSITORY_OWNER="fictionaloperator",
-                       SWARM_FORBIDDEN_IDENTIFIERS="")
+                       SWARM_FORBIDDEN_IDENTIFIERS="secondsyntheticprobe")
             cmd = [sys.executable, "-B", str(SCANNER), "--artifact", str(path)]
             result = subprocess.run(cmd, env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 1)
@@ -174,6 +174,82 @@ class PrivacyScannerTests(unittest.TestCase):
         # A match with no trailing separator must not be lost at EOF.
         for enc in ENCODINGS:
             self.assertEqual(self.scan(["Caf\u00e9Probe"], "CAFE\u0301PROBE".encode(enc), 1)[0], 1)
+
+
+    def test_explicit_word_mode_and_strict_default(self):
+        for enc in ENCODINGS:
+            for width in (1, 2, 3, 5, 17, 256):
+                for value in ("prefixprobe", "probesuffix", "prefixprobesuffix", "probe7", "probe\u0301"):
+                    with self.subTest(enc=enc, width=width, value=value):
+                        self.assertEqual(self.scan(["word:probe"], value.encode(enc), width)[0], 0)
+                for value in ("probe", "(PROBE)", "folder/probe/file", "probe_file", "prefix probe"):
+                    with self.subTest(enc=enc, width=width, value=value):
+                        self.assertEqual(self.scan(["word:probe"], value.encode(enc), width)[0], 1)
+                self.assertEqual(self.scan(["probe"], "prefixprobesuffix".encode(enc), width)[0], 1)
+
+    def test_word_unicode_and_filename(self):
+        self.assert_detected(["word:Caf\u00e9Probe"], "CAFE\u0301PROBE")
+        audit = scanner.Audit(["word:probe"])
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(audit.name("probesuffix.txt"), "probesuffix.txt")
+            self.assertEqual(audit.name("folder/probe.txt"), "[redacted file name]")
+
+    def test_malformed_word_entry_fails_closed(self):
+        for value in ("word:", "word: ", "word:."):
+            with self.assertRaises(ValueError):
+                scanner.Audit([value])
+
+    def test_exact_root_license_only(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "LICENSE"
+            approved = b"MIT License\r\nCopyright (c) 2026 FictionalOperator\r\nPermission granted.\r\n"
+            with patch.dict(os.environ, {"GITHUB_REPOSITORY_OWNER": "fictionaloperator"}):
+                for data, root_license, expected in (
+                    (approved, True, 0),
+                    (approved, False, 1),
+                    (approved + b"Private FictionalOperator path\n", True, 1),
+                    (approved + b"Copyright (c) 2026 FictionalOperator\n", True, 1),
+                    (approved.replace(b"FictionalOperator", b"FictionalOperator suffix"), True, 1),
+                    (approved + b"OtherPrivateIdentifier\n", True, 1),
+                ):
+                    with self.subTest(data=data, root_license=root_license):
+                        path.write_bytes(data)
+                        audit = scanner.Audit(["fictionaloperator", "otherprivateidentifier"])
+                        with contextlib.redirect_stderr(io.StringIO()):
+                            audit.file(path, path.name, root_license=root_license)
+                        self.assertEqual(audit.hits, expected)
+                        self.assertEqual(path.read_bytes(), data)
+
+    def test_root_license_symlink_not_exempt(self):
+        if os.name == "nt":
+            self.skipTest("symlinks require special privilege on Windows")
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "LICENSE"
+            path.symlink_to("fictionaloperator")
+            audit = scanner.Audit(["fictionaloperator"])
+            with contextlib.redirect_stderr(io.StringIO()):
+                audit.file(path, path.name, root_license=True)
+            self.assertEqual(audit.hits, 1)
+
+    def test_ci_requires_extra_secret(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "source.bin"
+            path.write_bytes(b"ordinary content")
+            cmd = [sys.executable, "-B", str(SCANNER), "--artifact", str(path)]
+            env = dict(os.environ, GITHUB_ACTIONS="true", GITHUB_REPOSITORY_OWNER="fictionaloperator")
+            for value in ("", " ,;\n ", "word:", "fictionaloperator"):
+                with self.subTest(value=value):
+                    result = subprocess.run(cmd, env=dict(env, SWARM_FORBIDDEN_IDENTIFIERS=value),
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("publication must stop", result.stderr)
+            result = subprocess.run(cmd, env=dict(env, SWARM_FORBIDDEN_IDENTIFIERS="otherprivateidentifier"),
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            path.write_bytes(b"otherprivateidentifier")
+            result = subprocess.run(cmd, env=dict(env, SWARM_FORBIDDEN_IDENTIFIERS="otherprivateidentifier"),
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
 
 
 if __name__ == "__main__":
