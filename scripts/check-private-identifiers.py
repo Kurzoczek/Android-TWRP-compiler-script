@@ -347,11 +347,10 @@ def main():
     args = parser.parse_args()
     names = identifiers()
     if os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
-        owner = fold_identifier(os.environ.get("GITHUB_REPOSITORY_OWNER", ""))
-        additional = [v[5:].strip() if v.startswith("word:") else v
+        configured = [v[5:].strip() if v.startswith("word:") else v
                       for v in configured_identifiers()]
-        if not any(v and fold_identifier(v) != owner for v in additional):
-            parser.error("SWARM_FORBIDDEN_IDENTIFIERS is missing or has no additional identifiers; publication must stop.")
+        if not any(configured):
+            parser.error("SWARM_FORBIDDEN_IDENTIFIERS is missing or empty; publication must stop.")
     if not names or not (args.source or args.artifacts or args.artifact):
         parser.error("Provide identifiers through the environment and a scan directory.")
     audit = Audit(names, args.installer_proof_dir, args.installer_format)

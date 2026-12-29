@@ -231,13 +231,13 @@ class PrivacyScannerTests(unittest.TestCase):
                 audit.file(path, path.name, root_license=True)
             self.assertEqual(audit.hits, 1)
 
-    def test_ci_requires_extra_secret(self):
+    def test_ci_requires_nonempty_secret(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "source.bin"
             path.write_bytes(b"ordinary content")
             cmd = [sys.executable, "-B", str(SCANNER), "--artifact", str(path)]
             env = dict(os.environ, GITHUB_ACTIONS="true", GITHUB_REPOSITORY_OWNER="fictionaloperator")
-            for value in ("", " ,;\n ", "word:", "fictionaloperator"):
+            for value in ("", " ,;\n ", "word:"):
                 with self.subTest(value=value):
                     result = subprocess.run(cmd, env=dict(env, SWARM_FORBIDDEN_IDENTIFIERS=value),
                                             capture_output=True, text=True)
@@ -250,6 +250,21 @@ class PrivacyScannerTests(unittest.TestCase):
             result = subprocess.run(cmd, env=dict(env, SWARM_FORBIDDEN_IDENTIFIERS="otherprivateidentifier"),
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 1)
+
+
+    def test_ci_accepts_owner_only_secret(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "source.bin"
+            path.write_bytes(b"ordinary content")
+            cmd = [sys.executable, "-B", str(SCANNER), "--artifact", str(path)]
+            env = dict(os.environ, GITHUB_ACTIONS="true", GITHUB_REPOSITORY_OWNER="fictionaloperator",
+                       SWARM_FORBIDDEN_IDENTIFIERS="FictionalOperator")
+            result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            path.write_bytes(b"prefixFictionalOperatorSuffix")
+            result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn("FictionalOperator", result.stderr)
 
 
 if __name__ == "__main__":

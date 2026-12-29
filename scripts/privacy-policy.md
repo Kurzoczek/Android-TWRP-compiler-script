@@ -1,6 +1,6 @@
 # Privacy scan policy
 
-- GitHub Actions stops the audit if `SWARM_FORBIDDEN_IDENTIFIERS` is missing, empty, or contains no identifier additional to the repository owner.
+- GitHub Actions stops the audit if `SWARM_FORBIDDEN_IDENTIFIERS` is missing or contains no nonempty identifier. An explicitly configured owner-only secret is valid.
 - Configure the secret in Settings → Secrets and variables → Actions. Separate entries with commas, semicolons or newlines. The repository owner is automatically included.
 - Ordinary entries are strict case-insensitive Unicode-normalized substring matches, including within larger names and binary data.
 - Use `word:examplealias` only for an explicitly chosen ambiguous alias where whole Unicode tokens are intended. It requires letter/mark/number boundaries, so a longer word containing the alias is not a match. Keep actual account names as strict entries. Common words that also match the desired token can still cause alarms; remove genuinely irrelevant aliases rather than broadly excluding files.
